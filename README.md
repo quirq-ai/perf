@@ -75,10 +75,84 @@ qqperf bundle --store DIR --repo innernet --metric build-size --run-url URL --re
 qqperf manifest --base repo.toml --target app --params '{"bench": {...}}' --out bench.toml
 ```
 
+## Regression alerts (V1-PRF-01)
+
+After each perf run on main, `.github/workflows/perf-alerts.yml` runs `qqperf alerts` on the
+`perf-data` records for every benchmark in infra-config's `perf.toml` (read at the `pins.toml`
+commit), on each record's one `*_p50` value:
+
+- **regressed** when each of the newest 3 ok records is at least `alert_regression_pct` (10)
+  above the median of the 10 before them *and* above every one of those 10;
+- **unknown** with a reason when there are fewer than 13 ok records or no single `*_p50` value
+  (innernet-search has 12 today), never "no regression";
+- **ok** otherwise.
+
+Each regression opens one issue in this repo, labelled `perf-regression`, assigned to the gardener
+rotation (the policy-owner while infra-config's rotation is empty), with the commits, values and
+perf runs. While that issue is open, nothing else is filed for the benchmark, however many new
+records keep it regressed; once it is closed, only a regression on commits it does not name opens
+a new one. The job runs no product code, installs nothing, and its token can only write issues.
+Records come from the job that runs product code, so the issue shows only what has a strict
+shape: 40-hex commits, a plain value name and unit, and this repo's own run pages; a record with
+anything else makes its benchmark `unknown` and files nothing.
+
+Why the second condition: these are single runs on shared runners. On xo-space's stored
+server-start records the newest value alone was 10 % over the median of the 5 before it in 9 of
+36 cases; with the rule above none of the points alerts (a test replays them). What it catches,
+measured by planting steps into streams (2026-12-28 audit):
+
+| Step | Caught |
+|---|---|
+| 10 %, on a quiet stream with no noise | always |
+| 10 %, with 1-5 % noise | about a quarter of the time |
+| 20 %, with up to 3 % noise | almost always |
+| 10 % / 50 % / 2x, planted into the real xo-space history | 5 / 19 / 24 of 30 positions |
+
+So on today's runners it is a large-step alarm, not a 10 % detector: once the first slow record
+enters the baseline its max rises, leaving one or two chances to alert. Slow drift (1 % a commit)
+is never seen, since each window's baseline moves with it. Both need v1's repeated A/B runs on
+one machine, not a looser threshold.
+
+```sh
+qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-issues | --issues-dir DIR] [--strict]
+```
+
+Exit 0 no regression, 3 a regression (filed when asked), 2 the check could not run (or, with
+`--strict`, a benchmark could not be judged). 1 is any uncaught error; the workflow treats
+everything but 0 and 3 as a failed job.
+
+## Bundle-size budget (V1-PRF-02)
+
+`qqperf budget` measures a change's own `.next` output with the same code as the `build-size`
+record and fails when a budgeted value is over its limit, or cannot be measured (missing is never
+within budget). The limits are infra-config's `perf.toml` `[[budget]]` for the repo, in bytes per
+build-size value (for innernet: `shared_first_load_js_gzip_bytes`, the JS every route loads
+first, and `static_js_gzip_bytes`).
+
+Generated presubmits run it through this repo's composite action, right after the build, so it is
+part of the repo's required check:
+
+```yaml
+- uses: quirq-ai/perf/budget@<commit>
+  with:
+    dist: .next
+    limits: '{"shared_first_load_js_gzip_bytes": 143000}'
+```
+
+The action runs `tools/qqperf` from source on the runner's python3: nothing is installed and no
+token is used. It writes a table to the job summary. Presubmit checks that a planted size jump
+fails.
+
+```sh
+qqperf budget --dist PATH/.next --limits '{"static_js_gzip_bytes": 256000}' [--json-out FILE]
+```
+
 ## v0 status
 
 | Item | What | PR | State |
 |---|---|---|---|
+| V1-PRF-01 | Trend and threshold alerts to the gardener | this branch | in review |
+| V1-PRF-02 | Bundle-size budget as a check (`budget` action) | this branch | in review; generated into presubmits by infra-config |
 | V0-PRF-02 | Build-size record for Next.js apps | #2 | merged; innernet history on [`perf-data`](../../blob/perf-data/innernet/build-size.jsonl) since run [37202550498](../../actions/runs/37202550498) |
 | V0-PRF-01 | `bench` capability and storage | recipes#10, #4, #5 | merged; first records from run [37204645471](../../actions/runs/37204645471), in test-pipelines' results store. Polls `main` until product post-submit exists (V0-GAR-01) |
 

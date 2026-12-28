@@ -56,3 +56,13 @@ def product_repo(tmp_path) -> Path:
     (repo / "a").write_text("3")
     git(repo, "commit", "-q", "-am", "three")
     return repo
+
+
+@pytest.fixture(scope="session")
+def config_root() -> Path:
+    """infra-config at pins.toml's commit. CI checks it out to .qq/infra-config."""
+    import os
+    root = Path(os.environ.get("QQ_INFRA_CONFIG", Path(__file__).resolve().parents[1] / ".qq" / "infra-config"))
+    if not (root / "tools" / "qqcfg.py").is_file():
+        pytest.fail(f"no infra-config checkout at {root}; clone the pins.toml commit there or set QQ_INFRA_CONFIG")
+    return root

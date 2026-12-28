@@ -1,0 +1,64 @@
+# V1-PRF-01: after each perf run on main, check every infra-config perf.toml benchmark for a
+# sustained regression and alert the gardener: one issue per regression in this repo, labelled
+# perf-regression and assigned to the gardener rotation (the policy-owner while it is empty).
+#
+# Trust: runs no product code and installs nothing. It reads this repo's source (qqperf, standard
+# library only), infra-config at the pins.toml commit and the perf-data branch, and its token can
+# only write issues.
+name: perf-alerts
+on:
+  workflow_run:
+    workflows: [perf]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: perf-alerts   # one writer of alert issues at a time, so one regression gets one issue
+  cancel-in-progress: false
+env:
+  DATA_BRANCH: perf-data
+jobs:
+  alerts:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.head_branch == 'main'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && github.event.workflow_run.path == '.github/workflows/perf.yml')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write   # the alert issues; nothing else
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: read the infra-config pin
+        id: pin
+        run: python3 -c "import tomllib; print('commit=' + tomllib.load(open('pins.toml', 'rb'))['infra-config']['commit'])" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: quirq-ai/infra-config
+          ref: ${{ steps.pin.outputs.commit }}
+          path: .qq/infra-config
+          persist-credentials: false
+      - name: the records stored so far
+        shell: bash
+        run: |
+          mkdir -p .qq/data
+          git fetch --quiet --depth 1 origin "$DATA_BRANCH"
+          git archive FETCH_HEAD | tar -x -C .qq/data
+      - name: check the benchmarks and alert the gardener
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          rc=0
+          tools/qqperf alerts --store .qq/data --config .qq/infra-config --file-issues \
+            --out "$RUNNER_TEMP/alerts.json" || rc=$?
+          { echo '## Perf alerts (V1-PRF-01)'; echo '```json'; cat "$RUNNER_TEMP/alerts.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # 3 is a regression, already filed as an issue; anything but 0 or 3 is a broken check,
+          # including 1 from an uncaught error, so a crash never reads as a quiet run.
+          case "$rc" in 0|3) ;; *) echo "::error::perf alerts could not run (exit $rc)"; exit 1 ;; esac

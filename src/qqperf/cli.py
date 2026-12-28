@@ -12,6 +12,8 @@
     qqperf merge --store DIR --from DIR --repo NAME... [--metric M]... [--commit SHA]... [--run-url URL]
                  [--run-url-prefix URL] [--max-records N]
     qqperf bundle --store DIR --repo NAME --metric M --run-url URL --results-out DIR
+    qqperf budget --dist DIR --limits JSON [--summary FILE] [--json-out FILE]
+    qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-issues | --issues-dir DIR]
 
 `pending` lists the commits of a branch (first parent, newest first) with no ok record that have
 not yet failed MAX_ATTEMPTS times, down to the oldest commit the store has any record of (older
@@ -215,6 +217,58 @@ def cmd_bundle(args) -> int:
     return 0
 
 
+REGRESSED = 3   # alerts: a regression, filed. Not 1, which an uncaught Python error also exits with.
+
+
+def cmd_alerts(args) -> int:
+    """V1-PRF-01: check each perf.toml benchmark for a sustained regression; alert the gardener."""
+    import os
+    from qqperf import alerts
+    cfg = alerts.load_config(Path(args.config))
+    report = alerts.run(_store(args), cfg)
+    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        Path(args.out).write_text(text)
+    if args.json:
+        print(text, end="")
+    else:
+        for c in report["checks"]:
+            print(f"{c['repo']} {c['benchmark']}: {c['state']}: {c['reason']}")
+    if args.issues_dir or args.file_issues:
+        if args.issues_dir:
+            issues = alerts.LocalIssues(Path(args.issues_dir))
+        else:
+            repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
+            if not (repo and token):
+                raise alerts.AlertError("--file-issues needs GITHUB_REPOSITORY and GITHUB_TOKEN")
+            issues = alerts.GitHubIssues(repo, token)
+        for url in alerts.file_alerts(report, issues, alerts.gardeners(cfg)):
+            print(f"alert: {url}")
+    regressed = any(c["state"] == "regressed" for c in report["checks"])
+    unknown = any(c["state"] == "unknown" for c in report["checks"])
+    return REGRESSED if regressed else 2 if unknown and args.strict else 0
+
+
+def cmd_budget(args) -> int:
+    """V1-PRF-02: fail when a Next.js build is over its bundle-size budget."""
+    import os
+    from qqperf import budget
+    ok, lines = budget.check(Path(args.dist), budget.parse_limits(args.limits))
+    text = budget.report(ok, lines)
+    print(text, end="")
+    summary = args.summary or os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text)
+    if args.json_out:
+        Path(args.json_out).write_text(budget.to_json(ok, lines))
+    for x in lines:
+        if x.over:
+            got = "could not be measured" if x.measured is None else f"is {x.measured:,} bytes"
+            print(f"::error::{x.value} {got}, over its budget of {x.limit:,} bytes (infra-config perf.toml)")
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="qqperf", description=__doc__.split("\n")[0])
     ap.add_argument("--version", action="version", version=f"qqperf {__version__}")
@@ -298,6 +352,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--github-output", help="append bundle=PATH and name=NAME here")
     p.set_defaults(func=cmd_bundle)
 
+    p = sub.add_parser("budget", help="fail when a Next.js build is over its size budget (V1-PRF-02)")
+    p.add_argument("--dist", required=True, help="the build output directory (.next)")
+    p.add_argument("--limits", required=True, help='JSON: {"<build-size value>": <max bytes>, ...}')
+    p.add_argument("--summary", help="append the report here (default: GITHUB_STEP_SUMMARY)")
+    p.add_argument("--json-out", help="also write the result (qq-perf-budget/1) here")
+    p.set_defaults(func=cmd_budget)
+
+    p = sub.add_parser("alerts", help="sustained regressions on perf.toml benchmarks (V1-PRF-01)")
+    p.add_argument("--store", required=True, help="the store's root directory (perf-data)")
+    p.add_argument("--backend", default="files", help="store backend (v0: files)")
+    p.add_argument("--config", required=True, help="an infra-config checkout (perf.toml, org.toml)")
+    p.add_argument("--out", help="also write the report (qq-perf-alerts/1) here")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--file-issues", action="store_true",
+                   help="open one issue per regression in GITHUB_REPOSITORY, assigned to the gardener")
+    p.add_argument("--issues-dir", help="keep the alert issues as files here instead (offline)")
+    p.add_argument("--strict", action="store_true", help="exit 2 when a benchmark cannot be judged")
+    p.set_defaults(func=cmd_alerts)
+
     args = ap.parse_args(argv)
     if args.cmd == "record" and args.metric == BUILD_SIZE and args.error is None and not args.dist:
         ap.error("record build-size needs --dist, or --error for a failed build")
@@ -306,8 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("record bench needs --target")
         if args.error is None and not args.bench_dir:
             ap.error("record bench needs --bench-dir, or --error for a failed run")
+    from qqperf.alerts import AlertError
+    from qqperf.budget import BudgetError
     try:
         return args.func(args)
+    except (AlertError, BudgetError) as e:   # a check that could not run exits 2, never 0 or REGRESSED
+        print(f"qqperf: {e}", file=sys.stderr)
+        return 2
     except (size.SizeError, StoreError, record.RecordError, bench.BenchError) as e:
         print(f"qqperf: {e}", file=sys.stderr)
         return 1

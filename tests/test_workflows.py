@@ -54,3 +54,28 @@ def test_store_skips_an_empty_ledger_directory():
     loop = store.split("          for dir in .qq/new/ledger--*/; do\n")[1]
     assert loop.splitlines()[2].strip() == \
         "[ -n \"$(find \"$dir\" -name '*.jsonl' -print -quit)\" ] || continue"
+
+
+def test_alerts_job_installs_nothing_and_writes_only_issues():
+    text = (ROOT / ".github" / "workflows" / "perf-alerts.yml").read_text()
+    assert "pip install" not in text and "setup-python" not in text and "setup-node" not in text
+    assert re.findall(r"^\s+(contents|issues|pull-requests|actions): (\w+)", text, re.M) == [
+        ("contents", "read"), ("contents", "read"), ("issues", "write")]
+    assert text.count("persist-credentials: false") == text.count("actions/checkout@")
+    assert "tools/qqperf alerts" in text and "ref: main" in text
+
+
+def test_alerts_read_infra_config_at_the_pin():
+    import tomllib
+    pin = tomllib.loads((ROOT / "pins.toml").read_text())["infra-config"]["commit"]
+    assert re.fullmatch(r"[0-9a-f]{40}", pin)
+    for wf in ("perf-alerts.yml", "presubmit.yml"):
+        assert "pins.toml" in (ROOT / ".github" / "workflows" / wf).read_text()
+
+
+def test_alerts_job_fails_on_anything_but_quiet_or_filed():
+    """3 is "regressed, filed"; 1 is also what an uncaught Python error exits with, so it fails."""
+    text = (ROOT / ".github" / "workflows" / "perf-alerts.yml").read_text()
+    assert 'case "$rc" in 0|3) ;; *)' in text and "-le" not in text
+    from qqperf import cli
+    assert cli.REGRESSED == 3

@@ -1,0 +1,6 @@
+# Other qq repos this one reads, by pinned commit (never copied). Policy comes from infra-config.
+# TODO(expert): let rollers move these pins.
+
+[infra-config]
+source = "https://github.com/quirq-ai/infra-config"
+commit = "36fdd2b566004b680712a2209be34edec99eddce"   # main after #39; perf.toml benchmarks with alert_regression_pct
