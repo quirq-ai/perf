@@ -31,6 +31,8 @@ jobs:
       - run: python -m pytest -q -p no:cacheprovider
       - name: a planted 10% regression alerts the gardener (V1-PRF-01 done-when, offline)
         run: python -m pytest -q -p no:cacheprovider tests/test_alerts.py::test_planted_10_percent_regression_alerts_the_gardener -v
+      - name: a planted size jump fails the bundle-size budget (V1-PRF-02 done-when, offline)
+        run: python -m pytest -q -p no:cacheprovider tests/test_budget.py::test_planted_size_jump_fails_the_check tests/test_budget.py::test_the_action_runs_qqperf_from_source -v
   # End to end, with the same scripts the perf workflow runs, at pinned product commits, into
   # scratch stores: V0-PRF-02's build size of innernet, and V0-PRF-01's benchmark of each product
   # repo. Each record is also written as a results bundle and read back with qqresults; presubmit

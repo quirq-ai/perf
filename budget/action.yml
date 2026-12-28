@@ -1,0 +1,27 @@
+# V1-PRF-02: the bundle-size budget check, for generated presubmits (infra-config qqcfg).
+# Used by commit, after the build step:
+#   - uses: quirq-ai/perf/budget@<commit>
+#     with:
+#       dist: .next
+#       limits: '{"shared_first_load_js_gzip_bytes": 143000}'
+# It measures the build output with qqperf's build-size code (standard library only, nothing is
+# installed, no token is used) and fails the step when a value is over its limit or not measured.
+name: qq bundle-size budget
+description: Fail when a Next.js build is over its infra-config perf.toml size budget (V1-PRF-02).
+inputs:
+  dist:
+    description: The Next.js build output directory.
+    required: false
+    default: .next
+  limits:
+    description: 'JSON object: build-size value name to its maximum bytes.'
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: bundle-size budget
+      shell: bash
+      env:
+        QQ_DIST: ${{ inputs.dist }}
+        QQ_LIMITS: ${{ inputs.limits }}
+      run: '"$GITHUB_ACTION_PATH/../tools/qqperf" budget --dist "$QQ_DIST" --limits "$QQ_LIMITS"'

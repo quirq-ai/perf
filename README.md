@@ -105,11 +105,38 @@ qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-is
 Exit 0 no regression, 1 a regression (filed when asked), 2 the check could not run (or, with
 `--strict`, a benchmark could not be judged).
 
+## Bundle-size budget (V1-PRF-02)
+
+`qqperf budget` measures a change's own `.next` output with the same code as the `build-size`
+record and fails when a budgeted value is over its limit, or cannot be measured (missing is never
+within budget). The limits are infra-config's `perf.toml` `[[budget]]` for the repo, in bytes per
+build-size value (for innernet: `shared_first_load_js_gzip_bytes`, the JS every route loads
+first, and `static_js_gzip_bytes`).
+
+Generated presubmits run it through this repo's composite action, right after the build, so it is
+part of the repo's required check:
+
+```yaml
+- uses: quirq-ai/perf/budget@<commit>
+  with:
+    dist: .next
+    limits: '{"shared_first_load_js_gzip_bytes": 143000}'
+```
+
+The action runs `tools/qqperf` from source on the runner's python3: nothing is installed and no
+token is used. It writes a table to the job summary. Presubmit checks that a planted size jump
+fails.
+
+```sh
+qqperf budget --dist PATH/.next --limits '{"static_js_gzip_bytes": 256000}' [--json-out FILE]
+```
+
 ## v0 status
 
 | Item | What | PR | State |
 |---|---|---|---|
 | V1-PRF-01 | Trend and threshold alerts to the gardener | this branch | in review |
+| V1-PRF-02 | Bundle-size budget as a check (`budget` action) | this branch | in review; generated into presubmits by infra-config |
 | V0-PRF-02 | Build-size record for Next.js apps | #2 | merged; innernet history on [`perf-data`](../../blob/perf-data/innernet/build-size.jsonl) since run [37202550498](../../actions/runs/37202550498) |
 | V0-PRF-01 | `bench` capability and storage | recipes#10, #4, #5 | merged; first records from run [37204645471](../../actions/runs/37204645471), in test-pipelines' results store. Polls `main` until product post-submit exists (V0-GAR-01) |
 
