@@ -13,7 +13,8 @@ Why both: these are single runs on shared CI runners. On xo-space's 41 stored se
 records (2026-10-04 to 2026-12-25), the newest value alone was 10 % over the median of the 5
 before it in 9 of 36 cases, with no code change behind most; the rule above flags none of them,
 and still flags a sustained 10 % step on a quiet stream. A regression smaller than the stream's
-own spread is not seen: that needs v1's repeated A/B runs (README), not a looser rule.
+own spread, or slow drift, is not seen (README has the measured catch rates): that needs v1's
+repeated A/B runs, not a looser rule.
 
 A benchmark with too few records, no stream, or no single `*_p50` value is `unknown` with a
 reason, never "no regression". Nothing here averages away the stored values: they stay raw.
@@ -21,15 +22,26 @@ reason, never "no regression". Nothing here averages away the stored values: the
 from __future__ import annotations
 
 import importlib.util
+import re
 import statistics
 import sys
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 SCHEMA = "qq-perf-alerts/1"
 # TODO(expert): read these from perf.toml once its area moves from stub to seed.
 RECENT = 3      # newest records that must all be regressed
 BASELINE = 10   # records before them that set the baseline
+
+
+# Records come from the measuring job, which runs product code, so every record field that reaches
+# an issue is checked against a strict shape first: a commit is 40 hex, a value name and a unit are
+# plain words, and a run is this repo's own run page. Anything else is never put in an issue.
+COMMIT = re.compile(r"[0-9a-f]{40}")
+WORD = re.compile(r"[a-z][a-z0-9_]{0,63}")
+UNIT = re.compile(r"[A-Za-z%]{1,16}")
+RUN_URL = re.compile(r"https://github\.com/quirq-ai/perf/actions/runs/[0-9]{1,20}/attempts/[0-9]{1,4}")
 
 
 class AlertError(Exception):
@@ -93,12 +105,29 @@ def _p50(record: dict) -> tuple[str, float, str] | None:
     return (vals[0]["name"], float(vals[0]["value"]), vals[0].get("unit", "")) if len(vals) == 1 else None
 
 
+def _committed(record: dict) -> datetime | None:
+    """The commit time as an aware datetime; the store holds both `Z` and `+05:30` forms."""
+    try:
+        t = datetime.fromisoformat(str(record.get("committed_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else None
+
+
+def _run_url(record: dict) -> str:
+    url = (record.get("run") or {}).get("url", "")
+    return url if isinstance(url, str) and RUN_URL.fullmatch(url) else ""
+
+
 def check(store, bench: dict) -> Check:
     repo, name = bench["repo"], bench["name"]
     pct = float(bench["alert_regression_pct"])
     base = Check(repo=repo, benchmark=name, state="unknown", reason="", threshold_pct=pct)
     rows = [r for r in store.records(repo, name) if r.get("status") == "ok"]
-    rows.sort(key=lambda r: (r.get("committed_at", ""), r.get("recorded_at", "")))
+    if any(_committed(r) is None for r in rows):
+        base.reason = "an ok record has no commit time with a zone; the commit order cannot be told"
+        return base
+    rows.sort(key=lambda r: (_committed(r), str(r.get("recorded_at", ""))))
     need = RECENT + BASELINE
     if len(rows) < need:
         base.reason = f"{len(rows)} ok records; {need} are needed ({BASELINE} baseline, {RECENT} newest)"
@@ -106,6 +135,13 @@ def check(store, bench: dict) -> Check:
     picked = [(_p50(r), r) for r in rows[-need:]]
     if any(p is None for p, _ in picked) or len({p[0] for p, _ in picked}) != 1:
         base.reason = "the records do not all carry one *_p50 value to compare"
+        return base
+    if len({p[2] for p, _ in picked}) != 1:
+        base.reason = f"the {picked[0][0][0]} values do not all have one unit"
+        return base
+    if not (WORD.fullmatch(picked[0][0][0]) and UNIT.fullmatch(picked[0][0][2])
+            and all(COMMIT.fullmatch(str(r.get("commit", ""))) for _, r in picked[BASELINE:])):
+        base.reason = "a record's value name, unit or commit is not plain text; it is not shown"
         return base
     base.value, base.unit = picked[0][0][0], picked[0][0][2]
     before = [p[1] for p, _ in picked[:BASELINE]]
@@ -117,7 +153,7 @@ def check(store, bench: dict) -> Check:
     bar = median * (1 + pct / 100)
     for (n, v, _), r in picked[BASELINE:]:
         base.recent.append({"commit": r["commit"], "value": v, "change_pct": round((v / median - 1) * 100, 2),
-                            "run": r.get("run", {}).get("url", "")})
+                            "run": _run_url(r)})
     hits = [x for x in base.recent if x["value"] >= bar and x["value"] > top]
     if len(hits) == RECENT:
         worst = min(x["change_pct"] for x in hits)
@@ -140,11 +176,40 @@ def run(store, cfg: dict) -> dict:
 # --- the alert itself: one issue per regression, assigned to the gardener ---------------------
 
 LABEL = "perf-regression"
+MARK = re.compile(r"<!-- qq-perf-alert: ([a-z0-9._-]+)/([a-z0-9._-]+) commits=([0-9a-f,]+) -->")
 
 
 def marker(c: dict) -> str:
-    """Names one regression: the repo, the benchmark and the first of its regressed commits."""
-    return f"<!-- qq-perf-alert: {c['repo']}/{c['benchmark']}/{c['recent'][0]['commit']} -->"
+    """Names one regression: the repo, the benchmark and the regressed commits it was filed for."""
+    return f"<!-- qq-perf-alert: {c['repo']}/{c['benchmark']} commits={','.join(x['commit'] for x in c['recent'])} -->"
+
+
+def covered_by(c: dict, issues: list[dict]) -> str:
+    """The issue that already covers this regression, or "".
+
+    An open issue for the same repo and benchmark covers any regression on it: the gardener has
+    one open issue per benchmark, however far the window moves. A closed one covers only windows
+    that share a commit with it, so a regression that is still in the window after a person
+    closed its issue is not filed again, and a new one after it is."""
+    now = {x["commit"] for x in c["recent"]}
+    closed = ""
+    for i in issues:
+        m = MARK.match(i.get("body") or "")
+        if not m or (m.group(1), m.group(2)) != (c["repo"], c["benchmark"]):
+            continue
+        if i.get("state") == "open":
+            return i["url"]
+        if not closed and now & set(m.group(3).split(",")):
+            closed = i["url"]
+    return closed
+
+
+def _plain(c: dict) -> bool:
+    """Every record-made field of a check is in its strict shape (the check sets them so; this is
+    the last look before anything is written to GitHub)."""
+    return bool(WORD.fullmatch(c.get("value", "")) and UNIT.fullmatch(c.get("unit", "")) and c["recent"]
+                and all(COMMIT.fullmatch(str(x.get("commit", ""))) and isinstance(x.get("value"), float)
+                        and (x.get("run") == "" or RUN_URL.fullmatch(str(x.get("run")))) for x in c["recent"]))
 
 
 def issue_title(c: dict) -> str:
@@ -172,19 +237,27 @@ class LocalIssues:
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def find(self, mark: str) -> str:
+    def list(self) -> list[dict]:
+        import json
+        out = []
         for p in sorted(self.root.glob("*.md")) if self.root.is_dir() else []:
-            if p.read_text().startswith(mark):
-                return f"local://{p.name}"
-        return ""
+            meta = json.loads(p.with_suffix(".json").read_text())
+            out.append({"url": f"local://{p.name}", "state": meta.get("state", "open"), "body": p.read_text()})
+        return out
 
     def open(self, title: str, body: str, label: str, assignees: list[str]) -> str:
+        import json
         self.root.mkdir(parents=True, exist_ok=True)
         n = len(list(self.root.glob("*.md"))) + 1
         (self.root / f"{n}.md").write_text(body)
-        (self.root / f"{n}.json").write_text(__import__("json").dumps(
-            {"title": title, "label": label, "assignees": assignees}))
+        (self.root / f"{n}.json").write_text(json.dumps(
+            {"title": title, "label": label, "assignees": assignees, "state": "open"}))
         return f"local://{n}.md"
+
+    def close(self, url: str) -> None:
+        import json
+        meta = self.root / url.removeprefix("local://").replace(".md", ".json")
+        meta.write_text(json.dumps({**json.loads(meta.read_text()), "state": "closed"}))
 
 
 class GitHubIssues:
@@ -212,17 +285,18 @@ class GitHubIssues:
         except (urllib.error.URLError, TimeoutError) as e:
             raise AlertError(f"GitHub API {method} {path}: {e}") from None
 
-    def find(self, mark: str) -> str:
+    def list(self) -> list[dict]:
+        """Every issue with the label, open and closed, so a closed alert still covers its commits."""
+        out = []
         for page in range(1, 11):
             status, issues = self._call("GET", f"/repos/{self.repo}/issues?labels={LABEL}&state=all"
                                                f"&per_page=100&page={page}")
-            if status != 200:
+            if status != 200 or not isinstance(issues, list):
                 raise AlertError(f"{self.repo}: looking for an earlier alert: HTTP {status}; opening none")
-            for i in issues:
-                if (i.get("body") or "").startswith(mark):
-                    return i["html_url"]
+            out += [{"url": i["html_url"], "state": i.get("state", ""), "body": i.get("body") or ""}
+                    for i in issues]
             if len(issues) < 100:
-                return ""
+                return out
         raise AlertError(f"{self.repo}: more than 1000 {LABEL} issues; opening none")
 
     def open(self, title: str, body: str, label: str, assignees: list[str]) -> str:
@@ -236,11 +310,19 @@ class GitHubIssues:
 
 
 def file_alerts(report: dict, issues, assignees: list[str]) -> list[str]:
-    """One issue per regression, never two: an earlier issue with its marker (open or closed) is kept."""
-    out = []
+    """One issue per regression, never two (`covered_by`): new records that keep the regression in
+    the window, or move it along, open nothing while its issue is open."""
+    out, known = [], None
     for c in report["checks"]:
         if c["state"] != "regressed":
             continue
-        url = issues.find(marker(c))
-        out.append(url or issues.open(issue_title(c), issue_body(c), LABEL, assignees))
+        if not _plain(c):
+            raise AlertError(f"{c['repo']} {c['benchmark']}: the report holds a value that is not plain text; "
+                             "opening no issue")
+        known = issues.list() if known is None else known
+        url = covered_by(c, known)
+        if not url:
+            url = issues.open(issue_title(c), issue_body(c), LABEL, assignees)
+            known.append({"url": url, "state": "open", "body": issue_body(c)})
+        out.append(url)
     return out

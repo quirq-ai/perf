@@ -71,3 +71,11 @@ def test_alerts_read_infra_config_at_the_pin():
     assert re.fullmatch(r"[0-9a-f]{40}", pin)
     for wf in ("perf-alerts.yml", "presubmit.yml"):
         assert "pins.toml" in (ROOT / ".github" / "workflows" / wf).read_text()
+
+
+def test_alerts_job_fails_on_anything_but_quiet_or_filed():
+    """3 is "regressed, filed"; 1 is also what an uncaught Python error exits with, so it fails."""
+    text = (ROOT / ".github" / "workflows" / "perf-alerts.yml").read_text()
+    assert 'case "$rc" in 0|3) ;; *)' in text and "-le" not in text
+    from qqperf import cli
+    assert cli.REGRESSED == 3

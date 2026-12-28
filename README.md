@@ -89,21 +89,37 @@ commit), on each record's one `*_p50` value:
 
 Each regression opens one issue in this repo, labelled `perf-regression`, assigned to the gardener
 rotation (the policy-owner while infra-config's rotation is empty), with the commits, values and
-perf runs; a later run finds it again by its marker and opens nothing new. The job runs no product
-code, installs nothing, and its token can only write issues.
+perf runs. While that issue is open, nothing else is filed for the benchmark, however many new
+records keep it regressed; once it is closed, only a regression on commits it does not name opens
+a new one. The job runs no product code, installs nothing, and its token can only write issues.
+Records come from the job that runs product code, so the issue shows only what has a strict
+shape: 40-hex commits, a plain value name and unit, and this repo's own run pages; a record with
+anything else makes its benchmark `unknown` and files nothing.
 
-Why the second condition: these are single runs on shared runners. On xo-space's 41 stored
+Why the second condition: these are single runs on shared runners. On xo-space's stored
 server-start records the newest value alone was 10 % over the median of the 5 before it in 9 of
-36 cases; with the rule above none of the 41 points alerts (a test replays them), and a planted
-sustained 10 % step on a quiet stream does. A regression smaller than the stream's own spread is
-not seen: that needs v1's repeated A/B runs on one machine, not a looser threshold.
+36 cases; with the rule above none of the points alerts (a test replays them). What it catches,
+measured by planting steps into streams (2026-12-28 audit):
+
+| Step | Caught |
+|---|---|
+| 10 %, on a quiet stream with no noise | always |
+| 10 %, with 1-5 % noise | about a quarter of the time |
+| 20 %, with up to 3 % noise | almost always |
+| 10 % / 50 % / 2x, planted into the real xo-space history | 5 / 19 / 24 of 30 positions |
+
+So on today's runners it is a large-step alarm, not a 10 % detector: once the first slow record
+enters the baseline its max rises, leaving one or two chances to alert. Slow drift (1 % a commit)
+is never seen, since each window's baseline moves with it. Both need v1's repeated A/B runs on
+one machine, not a looser threshold.
 
 ```sh
 qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-issues | --issues-dir DIR] [--strict]
 ```
 
-Exit 0 no regression, 1 a regression (filed when asked), 2 the check could not run (or, with
-`--strict`, a benchmark could not be judged).
+Exit 0 no regression, 3 a regression (filed when asked), 2 the check could not run (or, with
+`--strict`, a benchmark could not be judged). 1 is any uncaught error; the workflow treats
+everything but 0 and 3 as a failed job.
 
 ## Bundle-size budget (V1-PRF-02)
 

@@ -217,6 +217,9 @@ def cmd_bundle(args) -> int:
     return 0
 
 
+REGRESSED = 3   # alerts: a regression, filed. Not 1, which an uncaught Python error also exits with.
+
+
 def cmd_alerts(args) -> int:
     """V1-PRF-01: check each perf.toml benchmark for a sustained regression; alert the gardener."""
     import os
@@ -243,7 +246,7 @@ def cmd_alerts(args) -> int:
             print(f"alert: {url}")
     regressed = any(c["state"] == "regressed" for c in report["checks"])
     unknown = any(c["state"] == "unknown" for c in report["checks"])
-    return 1 if regressed else 2 if unknown and args.strict else 0
+    return REGRESSED if regressed else 2 if unknown and args.strict else 0
 
 
 def cmd_budget(args) -> int:
@@ -380,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     from qqperf.budget import BudgetError
     try:
         return args.func(args)
-    except (AlertError, BudgetError) as e:   # 1 means "regressed" for alerts, so a broken check exits 2
+    except (AlertError, BudgetError) as e:   # a check that could not run exits 2, never 0 or REGRESSED
         print(f"qqperf: {e}", file=sys.stderr)
         return 2
     except (size.SizeError, StoreError, record.RecordError, bench.BenchError) as e:

@@ -69,3 +69,13 @@ def test_the_action_runs_qqperf_from_source(next_dist, tmp_path):
     run = action.split("run: ", 1)[1].strip().strip("'")
     r = subprocess.run(["bash", "-c", run], env=env, cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr + r.stdout
+
+
+def test_one_value_over_fails_even_when_the_other_is_within(next_dist, tmp_path, capsys):
+    lim = limits_for(next_dist, 1.1)
+    lim["static_js_gzip_bytes"] = 1
+    assert cli.main(["budget", "--dist", str(next_dist), "--limits", json.dumps(lim),
+                     "--summary", str(tmp_path / "s.md")]) == 1
+    out = capsys.readouterr().out
+    assert "OVER BUDGET" in out and "::error::static_js_gzip_bytes is" in out
+    assert "::error::shared_first_load_js_gzip_bytes" not in out
