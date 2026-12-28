@@ -12,6 +12,7 @@
     qqperf merge --store DIR --from DIR --repo NAME... [--metric M]... [--commit SHA]... [--run-url URL]
                  [--run-url-prefix URL] [--max-records N]
     qqperf bundle --store DIR --repo NAME --metric M --run-url URL --results-out DIR
+    qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-issues | --issues-dir DIR]
 
 `pending` lists the commits of a branch (first parent, newest first) with no ok record that have
 not yet failed MAX_ATTEMPTS times, down to the oldest commit the store has any record of (older
@@ -215,6 +216,35 @@ def cmd_bundle(args) -> int:
     return 0
 
 
+def cmd_alerts(args) -> int:
+    """V1-PRF-01: check each perf.toml benchmark for a sustained regression; alert the gardener."""
+    import os
+    from qqperf import alerts
+    cfg = alerts.load_config(Path(args.config))
+    report = alerts.run(_store(args), cfg)
+    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        Path(args.out).write_text(text)
+    if args.json:
+        print(text, end="")
+    else:
+        for c in report["checks"]:
+            print(f"{c['repo']} {c['benchmark']}: {c['state']}: {c['reason']}")
+    if args.issues_dir or args.file_issues:
+        if args.issues_dir:
+            issues = alerts.LocalIssues(Path(args.issues_dir))
+        else:
+            repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
+            if not (repo and token):
+                raise alerts.AlertError("--file-issues needs GITHUB_REPOSITORY and GITHUB_TOKEN")
+            issues = alerts.GitHubIssues(repo, token)
+        for url in alerts.file_alerts(report, issues, alerts.gardeners(cfg)):
+            print(f"alert: {url}")
+    regressed = any(c["state"] == "regressed" for c in report["checks"])
+    unknown = any(c["state"] == "unknown" for c in report["checks"])
+    return 1 if regressed else 2 if unknown and args.strict else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="qqperf", description=__doc__.split("\n")[0])
     ap.add_argument("--version", action="version", version=f"qqperf {__version__}")
@@ -298,6 +328,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--github-output", help="append bundle=PATH and name=NAME here")
     p.set_defaults(func=cmd_bundle)
 
+    p = sub.add_parser("alerts", help="sustained regressions on perf.toml benchmarks (V1-PRF-01)")
+    p.add_argument("--store", required=True, help="the store's root directory (perf-data)")
+    p.add_argument("--backend", default="files", help="store backend (v0: files)")
+    p.add_argument("--config", required=True, help="an infra-config checkout (perf.toml, org.toml)")
+    p.add_argument("--out", help="also write the report (qq-perf-alerts/1) here")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--file-issues", action="store_true",
+                   help="open one issue per regression in GITHUB_REPOSITORY, assigned to the gardener")
+    p.add_argument("--issues-dir", help="keep the alert issues as files here instead (offline)")
+    p.add_argument("--strict", action="store_true", help="exit 2 when a benchmark cannot be judged")
+    p.set_defaults(func=cmd_alerts)
+
     args = ap.parse_args(argv)
     if args.cmd == "record" and args.metric == BUILD_SIZE and args.error is None and not args.dist:
         ap.error("record build-size needs --dist, or --error for a failed build")
@@ -306,8 +348,12 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("record bench needs --target")
         if args.error is None and not args.bench_dir:
             ap.error("record bench needs --bench-dir, or --error for a failed run")
+    from qqperf.alerts import AlertError
     try:
         return args.func(args)
+    except AlertError as e:   # 1 means "regressed" for alerts, so a broken check exits 2
+        print(f"qqperf: {e}", file=sys.stderr)
+        return 2
     except (size.SizeError, StoreError, record.RecordError, bench.BenchError) as e:
         print(f"qqperf: {e}", file=sys.stderr)
         return 1

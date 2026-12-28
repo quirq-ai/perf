@@ -75,10 +75,41 @@ qqperf bundle --store DIR --repo innernet --metric build-size --run-url URL --re
 qqperf manifest --base repo.toml --target app --params '{"bench": {...}}' --out bench.toml
 ```
 
+## Regression alerts (V1-PRF-01)
+
+After each perf run on main, `.github/workflows/perf-alerts.yml` runs `qqperf alerts` on the
+`perf-data` records for every benchmark in infra-config's `perf.toml` (read at the `pins.toml`
+commit), on each record's one `*_p50` value:
+
+- **regressed** when each of the newest 3 ok records is at least `alert_regression_pct` (10)
+  above the median of the 10 before them *and* above every one of those 10;
+- **unknown** with a reason when there are fewer than 13 ok records or no single `*_p50` value
+  (innernet-search has 12 today), never "no regression";
+- **ok** otherwise.
+
+Each regression opens one issue in this repo, labelled `perf-regression`, assigned to the gardener
+rotation (the policy-owner while infra-config's rotation is empty), with the commits, values and
+perf runs; a later run finds it again by its marker and opens nothing new. The job runs no product
+code, installs nothing, and its token can only write issues.
+
+Why the second condition: these are single runs on shared runners. On xo-space's 41 stored
+server-start records the newest value alone was 10 % over the median of the 5 before it in 9 of
+36 cases; with the rule above none of the 41 points alerts (a test replays them), and a planted
+sustained 10 % step on a quiet stream does. A regression smaller than the stream's own spread is
+not seen: that needs v1's repeated A/B runs on one machine, not a looser threshold.
+
+```sh
+qqperf alerts --store DIR --config INFRA_CONFIG [--json] [--out FILE] [--file-issues | --issues-dir DIR] [--strict]
+```
+
+Exit 0 no regression, 1 a regression (filed when asked), 2 the check could not run (or, with
+`--strict`, a benchmark could not be judged).
+
 ## v0 status
 
 | Item | What | PR | State |
 |---|---|---|---|
+| V1-PRF-01 | Trend and threshold alerts to the gardener | this branch | in review |
 | V0-PRF-02 | Build-size record for Next.js apps | #2 | merged; innernet history on [`perf-data`](../../blob/perf-data/innernet/build-size.jsonl) since run [37202550498](../../actions/runs/37202550498) |
 | V0-PRF-01 | `bench` capability and storage | recipes#10, #4, #5 | merged; first records from run [37204645471](../../actions/runs/37204645471), in test-pipelines' results store. Polls `main` until product post-submit exists (V0-GAR-01) |
 
