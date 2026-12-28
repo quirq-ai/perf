@@ -54,7 +54,7 @@ def test_planted_10_percent_regression_alerts_the_gardener(config_root, tmp_path
     assert [x["change_pct"] for x in c["recent"]] == [10.0, 11.0, 12.0]
     body = (tmp_path / "issues" / "1.md").read_text()
     meta = json.loads((tmp_path / "issues" / "1.json").read_text())
-    assert body.startswith(f"<!-- qq-perf-alert: xo-space/xo-space-server-start commits={11:040x},{12:040x},{13:040x} -->")
+    assert body.startswith(f"<!-- qq-perf-alert: xo-space/xo-space-server-start commits={11:040x},{12:040x},{13:040x} worst=10.00 -->")
     assert RUN.format(1010) in body
     assert meta["assignees"] == ["sharmasuraj0123"] and meta["label"] == "perf-regression"
     assert meta["title"].startswith("[qq perf] xo-space xo-space-server-start: startup_p50 up 10%")
@@ -99,7 +99,7 @@ def test_records_without_one_p50_are_unknown(config_root, tmp_path):
     write(tmp_path, QUIET + [1.1, 1.1, 1.1], name="startup")
     s = store.FileStore(tmp_path / "data")
     s.put(record.make(repo="xo-space", commit="f" * 40, metric="xo-space-server-start", target="server",
-                      committed_at="2026-12-31T00:00:00Z", values=[{"name": "startup_mean", "value": 1.0, "unit": "s"}],
+                      committed_at="2026-12-02T00:00:00Z", values=[{"name": "startup_mean", "value": 1.0, "unit": "s"}],
                       runner_info=record.runner("ubuntu-24.04", "github")))
     c = xo(alerts.run(s, alerts.load_config(config_root)))
     assert c["state"] == "unknown" and "*_p50" in c["reason"]
@@ -189,15 +189,32 @@ def test_failed_records_are_left_out(config_root, tmp_path):
     assert c["state"] == "unknown" and c["reason"].startswith("12 ok records")
 
 
-def test_a_record_with_no_commit_time_is_unknown_not_a_crash(config_root, tmp_path):
-    s = write(tmp_path, QUIET + [1.10, 1.11, 1.12])
+def _set_committed(tmp_path, index, value):
     path = tmp_path / "data" / "xo-space" / "xo-space-server-start.jsonl"
     lines = path.read_text().splitlines()
-    rec = json.loads(lines[0])
-    rec["committed_at"] = None
-    path.write_text("\n".join([json.dumps(rec), *lines[1:]]) + "\n")
-    c = xo(alerts.run(store.FileStore(tmp_path / "data"), alerts.load_config(config_root)))
-    assert c["state"] == "unknown" and "commit time" in c["reason"]
+    rec = json.loads(lines[index])
+    rec["committed_at"] = value
+    lines[index] = json.dumps(rec)
+    path.write_text("\n".join(lines) + "\n")
+
+
+@pytest.mark.parametrize("when", [None, "not a time", "2026-12-01T00:00:00", "2099-01-01T00:00:00Z"])
+def test_one_record_with_a_bad_commit_time_never_silences_the_benchmark(config_root, tmp_path, when):
+    """Missing, zone-less or far-future commit times are left out and said so; the rest still alerts."""
+    write(tmp_path, [1.0] + QUIET + [1.10, 1.11, 1.12])
+    _set_committed(tmp_path, 0, when)
+    c = xo(alerts.run(store.FileStore(tmp_path / "data"), alerts.load_config(config_root),
+                      now=alerts.datetime(2026, 12, 28, tzinfo=alerts.timezone.utc)))
+    assert c["state"] == "regressed" and "1 record(s) left out" in c["reason"], c["reason"]
+
+
+def test_a_far_future_record_cannot_hold_the_window(config_root, tmp_path):
+    write(tmp_path, QUIET + [1.10, 1.11, 1.12])
+    _set_committed(tmp_path, 12, "2099-01-01T00:00:00Z")      # the newest regressed record
+    write(tmp_path, [1.13], start=13)
+    c = xo(alerts.run(store.FileStore(tmp_path / "data"), alerts.load_config(config_root),
+                      now=alerts.datetime(2026, 12, 28, tzinfo=alerts.timezone.utc)))
+    assert [x["commit"] for x in c["recent"]] == [f"{i:040x}" for i in (11, 12, 14)]
 
 
 HOSTILE = ["@victim", "![x](https://evil.invalid/p.png)", "[click](https://evil.invalid)", "<img src=x>",
@@ -262,3 +279,37 @@ def test_an_uncaught_error_is_not_a_quiet_run(config_root, tmp_path, monkeypatch
     monkeypatch.setattr(alerts.LocalIssues, "list", boom)
     with pytest.raises(ConnectionResetError):
         cli.main(regressed_args(tmp_path, config_root))   # Python exits 1, which the workflow fails on
+
+
+def test_a_much_worse_regression_is_filed_beside_the_open_issue(config_root, tmp_path):
+    """A second full step on top of an open alert gets its own issue; a smaller rise does not."""
+    write(tmp_path, QUIET + [1.10, 1.11, 1.12])
+    cli.main(regressed_args(tmp_path, config_root))
+    write(tmp_path, [1.15, 1.16, 1.17], start=13)        # worse, but by less than another 10 points
+    cli.main(regressed_args(tmp_path, config_root))
+    assert issue_count(tmp_path) == 1
+    write(tmp_path, [2.0, 2.1, 2.2], start=16)           # a second step, far beyond the first
+    assert cli.main(regressed_args(tmp_path, config_root)) == 3
+    assert issue_count(tmp_path) == 2
+    cli.main(regressed_args(tmp_path, config_root))      # and that one is not filed twice
+    assert issue_count(tmp_path) == 2
+
+
+def test_an_issue_covers_only_its_own_benchmark(config_root, tmp_path):
+    write(tmp_path, QUIET + [1.10, 1.11, 1.12])
+    report = alerts.run(store.FileStore(tmp_path / "data"), alerts.load_config(config_root))
+    c = xo(report)
+    other = {"url": "local://9.md", "state": "open",
+             "body": alerts.marker({**c, "benchmark": "innernet-search"})}
+    elsewhere = {"url": "local://8.md", "state": "open", "body": alerts.marker({**c, "repo": "innernet"})}
+    assert alerts.covered_by(c, [other, elsewhere]) == ""
+    mine = {"url": "local://7.md", "state": "open", "body": alerts.marker(c)}
+    assert alerts.covered_by(c, [other, mine]) == "local://7.md"
+
+
+def test_an_open_issue_from_before_worst_was_recorded_still_covers(config_root, tmp_path):
+    write(tmp_path, QUIET + [1.10, 1.11, 1.12])
+    c = xo(alerts.run(store.FileStore(tmp_path / "data"), alerts.load_config(config_root)))
+    old = {"url": "local://1.md", "state": "open",
+           "body": f"<!-- qq-perf-alert: xo-space/xo-space-server-start commits={'a' * 40} -->"}
+    assert alerts.covered_by({**c, "recent": [{**x, "change_pct": 500.0} for x in c["recent"]]}, [old]) == "local://1.md"
