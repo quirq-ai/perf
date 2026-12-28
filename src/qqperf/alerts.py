@@ -26,7 +26,7 @@ import re
 import statistics
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = "qq-perf-alerts/1"
@@ -119,18 +119,27 @@ def _run_url(record: dict) -> str:
     return url if isinstance(url, str) and RUN_URL.fullmatch(url) else ""
 
 
-def check(store, bench: dict) -> Check:
+# A commit time later than the check's own clock by more than this is not believed.
+CLOCK_SKEW = timedelta(hours=1)
+
+
+def check(store, bench: dict, now: datetime | None = None) -> Check:
     repo, name = bench["repo"], bench["name"]
     pct = float(bench["alert_regression_pct"])
     base = Check(repo=repo, benchmark=name, state="unknown", reason="", threshold_pct=pct)
-    rows = [r for r in store.records(repo, name) if r.get("status") == "ok"]
-    if any(_committed(r) is None for r in rows):
-        base.reason = "an ok record has no commit time with a zone; the commit order cannot be told"
-        return base
+    latest = (now or datetime.now(timezone.utc)) + CLOCK_SKEW
+    ok = [r for r in store.records(repo, name) if r.get("status") == "ok"]
+    # A record whose commit time is missing or in the future cannot be placed in commit order, and
+    # one that always sorted last would hold the window for ever. It is left out, and said so,
+    # never allowed to silence the benchmark.
+    rows = [r for r in ok if (t := _committed(r)) is not None and t <= latest]
+    skipped = len(ok) - len(rows)
+    note = (f"; {skipped} record(s) left out: no commit time with a zone, or one in the future"
+            if skipped else "")
     rows.sort(key=lambda r: (_committed(r), str(r.get("recorded_at", ""))))
     need = RECENT + BASELINE
     if len(rows) < need:
-        base.reason = f"{len(rows)} ok records; {need} are needed ({BASELINE} baseline, {RECENT} newest)"
+        base.reason = f"{len(rows)} ok records; {need} are needed ({BASELINE} baseline, {RECENT} newest){note}"
         return base
     picked = [(_p50(r), r) for r in rows[-need:]]
     if any(p is None for p, _ in picked) or len({p[0] for p, _ in picked}) != 1:
@@ -156,19 +165,20 @@ def check(store, bench: dict) -> Check:
                             "run": _run_url(r)})
     hits = [x for x in base.recent if x["value"] >= bar and x["value"] > top]
     if len(hits) == RECENT:
-        worst = min(x["change_pct"] for x in hits)
+        low = min(x["change_pct"] for x in hits)
         base.state = "regressed"
-        base.reason = (f"the newest {RECENT} {base.value} values are all at least {worst:g} % over the "
+        base.reason = (f"the newest {RECENT} {base.value} values are all at least {low:g} % over the "
                        f"baseline median {median:g} {base.unit} and above its max {top:g}")
     else:
         base.state = "ok"
         base.reason = (f"{len(hits)} of the newest {RECENT} {base.value} values are both {pct:g} % over the "
                        f"baseline median {median:g} {base.unit} and above its max {top:g}")
+    base.reason += note
     return base
 
 
-def run(store, cfg: dict) -> dict:
-    checks = [check(store, b) for b in benchmarks(cfg)]
+def run(store, cfg: dict, now: datetime | None = None) -> dict:
+    checks = [check(store, b, now) for b in benchmarks(cfg)]
     return {"schema": SCHEMA, "rule": {"recent": RECENT, "baseline": BASELINE},
             "checks": [c.to_dict() for c in checks]}
 
@@ -176,21 +186,30 @@ def run(store, cfg: dict) -> dict:
 # --- the alert itself: one issue per regression, assigned to the gardener ---------------------
 
 LABEL = "perf-regression"
-MARK = re.compile(r"<!-- qq-perf-alert: ([a-z0-9._-]+)/([a-z0-9._-]+) commits=([0-9a-f,]+) -->")
+MARK = re.compile(r"<!-- qq-perf-alert: ([a-z0-9._-]+)/([a-z0-9._-]+) commits=([0-9a-f,]+)"
+                  r"(?: worst=(-?[0-9]+(?:\.[0-9]+)?))? -->")
+
+
+def worst(c: dict) -> float:
+    """The smallest change of the regressed values: how far the whole window is over the baseline."""
+    return min(x["change_pct"] for x in c["recent"])
 
 
 def marker(c: dict) -> str:
-    """Names one regression: the repo, the benchmark and the regressed commits it was filed for."""
-    return f"<!-- qq-perf-alert: {c['repo']}/{c['benchmark']} commits={','.join(x['commit'] for x in c['recent'])} -->"
+    """Names one regression: the repo, the benchmark, the regressed commits it was filed for and
+    how far over the baseline they all were."""
+    return (f"<!-- qq-perf-alert: {c['repo']}/{c['benchmark']} "
+            f"commits={','.join(x['commit'] for x in c['recent'])} worst={worst(c):.2f} -->")
 
 
 def covered_by(c: dict, issues: list[dict]) -> str:
     """The issue that already covers this regression, or "".
 
-    An open issue for the same repo and benchmark covers any regression on it: the gardener has
-    one open issue per benchmark, however far the window moves. A closed one covers only windows
-    that share a commit with it, so a regression that is still in the window after a person
-    closed its issue is not filed again, and a new one after it is."""
+    An open issue for the same repo and benchmark covers a regression on it however far the window
+    moves, unless the regression is now worse by another full threshold (a second step on top of
+    the first): that one gets its own issue, so an open issue never hides it. A closed issue covers
+    only windows that share a commit with it, so a regression that is still in the window after a
+    person closed its issue is not filed again, and a new one after it is."""
     now = {x["commit"] for x in c["recent"]}
     closed = ""
     for i in issues:
@@ -198,8 +217,10 @@ def covered_by(c: dict, issues: list[dict]) -> str:
         if not m or (m.group(1), m.group(2)) != (c["repo"], c["benchmark"]):
             continue
         if i.get("state") == "open":
-            return i["url"]
-        if not closed and now & set(m.group(3).split(",")):
+            filed = float(m.group(4)) if m.group(4) else float("inf")
+            if worst(c) < filed + c["threshold_pct"]:
+                return i["url"]
+        elif not closed and now & set(m.group(3).split(",")):
             closed = i["url"]
     return closed
 
@@ -213,8 +234,7 @@ def _plain(c: dict) -> bool:
 
 
 def issue_title(c: dict) -> str:
-    worst = min(x["change_pct"] for x in c["recent"])
-    return f"[qq perf] {c['repo']} {c['benchmark']}: {c['value']} up {worst:g}% from {c['recent'][0]['commit'][:12]}"
+    return f"[qq perf] {c['repo']} {c['benchmark']}: {c['value']} up {worst(c):g}% from {c['recent'][0]['commit'][:12]}"
 
 
 def issue_body(c: dict) -> str:

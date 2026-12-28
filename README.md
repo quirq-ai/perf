@@ -90,8 +90,10 @@ commit), on each record's one `*_p50` value:
 Each regression opens one issue in this repo, labelled `perf-regression`, assigned to the gardener
 rotation (the policy-owner while infra-config's rotation is empty), with the commits, values and
 perf runs. While that issue is open, nothing else is filed for the benchmark, however many new
-records keep it regressed; once it is closed, only a regression on commits it does not name opens
-a new one. The job runs no product code, installs nothing, and its token can only write issues.
+records keep it regressed, unless the regression grows by another full threshold (a second step
+on top of the first), which gets its own issue; once it is closed, only a regression on commits
+it does not name opens a new one. A record whose commit time is missing or in the future is left
+out of the stream (the check says how many), so one bad record cannot silence a benchmark. The job runs no product code, installs nothing, and its token can only write issues.
 Records come from the job that runs product code, so the issue shows only what has a strict
 shape: 40-hex commits, a plain value name and unit, and this repo's own run pages; a record with
 anything else makes its benchmark `unknown` and files nothing.
