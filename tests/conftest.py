@@ -60,9 +60,17 @@ def product_repo(tmp_path) -> Path:
 
 @pytest.fixture(scope="session")
 def config_root() -> Path:
-    """infra-config at pins.toml's commit. CI checks it out to .qq/infra-config."""
+    """infra-config at pins.toml's commit. CI checks it out to .qq/infra-config; `qq sync` links the
+    same commit (infra/repo.toml [deps.infra-config]) at .qq/deps/infra-config, which is what
+    test-pipelines' compat check has."""
     import os
-    root = Path(os.environ.get("QQ_INFRA_CONFIG", Path(__file__).resolve().parents[1] / ".qq" / "infra-config"))
-    if not (root / "tools" / "qqcfg.py").is_file():
-        pytest.fail(f"no infra-config checkout at {root}; clone the pins.toml commit there or set QQ_INFRA_CONFIG")
-    return root
+    repo = Path(__file__).resolve().parents[1]
+    if "QQ_INFRA_CONFIG" in os.environ:
+        candidates = [Path(os.environ["QQ_INFRA_CONFIG"])]
+    else:
+        candidates = [repo / ".qq" / "infra-config", repo / ".qq" / "deps" / "infra-config"]
+    for root in candidates:
+        if (root / "tools" / "qqcfg.py").is_file():
+            return root
+    pytest.fail(f"no infra-config checkout at {' or '.join(map(str, candidates))}; clone the "
+                "pins.toml commit there, run `qq sync`, or set QQ_INFRA_CONFIG")

@@ -73,6 +73,17 @@ def test_alerts_read_infra_config_at_the_pin():
         assert "pins.toml" in (ROOT / ".github" / "workflows" / wf).read_text()
 
 
+def test_the_synced_infra_config_is_the_pinned_commit():
+    """`qq sync` links infra/repo.toml's [deps.infra-config] for the tests where CI's checkout is
+    missing (test-pipelines' compat check). It must be the same commit as pins.toml."""
+    import tomllib
+    from qqsync.manifest import load
+    pin = tomllib.loads((ROOT / "pins.toml").read_text())["infra-config"]["commit"]
+    dep = load(ROOT / "infra" / "repo.toml")["deps"]["infra-config"]
+    assert dep["digest"] == f"git:{pin}"
+    assert dep["source"] == "https://github.com/quirq-ai/infra-config"
+
+
 def test_alerts_job_fails_on_anything_but_quiet_or_filed():
     """3 is "regressed, filed"; 1 is also what an uncaught Python error exits with, so it fails."""
     text = (ROOT / ".github" / "workflows" / "perf-alerts.yml").read_text()
