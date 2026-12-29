@@ -25,3 +25,7 @@ platforms.linux-x86_64 = { source = "oci://ghcr.io/quirq-ai/toolchains/python@sh
 name = "python-package"
 kind = "python-package"
 cacheable = false
+
+[deps.infra-config]
+source = "https://github.com/quirq-ai/infra-config"
+digest = "git:36fdd2b566004b680712a2209be34edec99eddce"
